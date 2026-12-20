@@ -145,7 +145,10 @@ export function renderHeader(me, active, { needsCount = 0, onSignOut } = {}) {
   const link = (key, href, label, extra = '') =>
     `<a href="${href}" class="${active === key ? 'active' : ''}">${label}${extra}</a>`;
   const badge = needsCount ? ` <span class="badge" aria-label="${needsCount} waiting">${needsCount}</span>` : '';
-  header.innerHTML = `
+  const demo = me?.demo
+    ? `<div class="demo-banner">A read-only demo, seen as ${escapeHtml(me.name)}. <a href="https://github.com/aarwitz/tm">Run your own board</a>.</div>`
+    : '';
+  header.innerHTML = `${demo}
     <div class="top-inner">
       <a href="/" class="brand">tm</a>
       <nav>
@@ -155,10 +158,10 @@ export function renderHeader(me, active, { needsCount = 0, onSignOut } = {}) {
       </nav>
       <div class="me">
         <span class="me-name">${escapeHtml(me?.name || '')}</span>
-        <button type="button" class="link-button" id="sign-out">Sign out</button>
+        ${me?.demo ? '' : '<button type="button" class="link-button" id="sign-out">Sign out</button>'}
       </div>
     </div>`;
-  header.querySelector('#sign-out').addEventListener('click', () => onSignOut && onSignOut());
+  header.querySelector('#sign-out')?.addEventListener('click', () => onSignOut && onSignOut());
 }
 
 /** Copy text and say so. */

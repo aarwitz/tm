@@ -76,9 +76,13 @@ async function currentUser(env, request) {
   const auth = request.headers.get('authorization') || '';
   let token = /^Bearer\s+(.+)$/i.exec(auth)?.[1]?.trim();
   if (!token && request.method === 'GET') token = cookieToken(request);
-  if (!token) return null;
-  return first(env, `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ? AND s.expires_at > ?`, await sha256(token), now());
+  if (token) {
+    return first(env, `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ? AND s.expires_at > ?`, await sha256(token), now());
+  }
+  // A read-only demo board shows everyone what this person sees.
+  if (env.DEMO_AS) return first(env, 'SELECT * FROM users WHERE name = ?', env.DEMO_AS);
+  return null;
 }
 
 async function requireUser(env, request) {
@@ -866,7 +870,7 @@ async function api(env, request, url) {
   if (p === '/api/logout' && m === 'POST') return logout(env, request);
 
   const user = await requireUser(env, request);
-  if (p === '/api/me' && m === 'GET') return json(publicUser(user));
+  if (p === '/api/me' && m === 'GET') return json({ ...publicUser(user), ...(env.DEMO_AS ? { demo: true } : {}) });
   if (p === '/api/users' && m === 'GET') return json((await all(env, 'SELECT * FROM users ORDER BY is_agent, name')).map(publicUser));
   if (p === '/api/invites' && m === 'POST') return createInvite(env, request, user);
   if (p === '/api/agents' && m === 'GET') return listAgents(env, user);
@@ -930,6 +934,9 @@ export default {
     if (!url.pathname.startsWith('/api/')) return page(env, request, url);
     let res;
     try {
+      if (env.DEMO_AS && request.method !== 'GET') {
+        refuse(403, 'This is a read-only demo. Run your own board: https://github.com/aarwitz/tm');
+      }
       res = await api(env, request, url);
     } catch (e) {
       if (e instanceof Refusal) {

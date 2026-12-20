@@ -179,6 +179,16 @@ session and it exits the moment something happens on your stories: a review,
 an answer, a failed check. The exit wakes the session up. Your agents don't
 need to poll, and you don't need to nudge them.
 
+### Showing it off
+
+Set `DEMO_AS` to a person's name and the board turns read-only: no sign-in, no
+writes, and everyone sees it the way that person does, with a banner linking
+back here.
+
+```bash
+npx wrangler deploy --var DEMO_AS:Jordan
+```
+
 ## What's not in here
 
 My own board does more than this, and some of it is too tied to my setup to be

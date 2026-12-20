@@ -14,6 +14,9 @@ Everything the CLI and the web UI do goes through this JSON API. The Worker in
   401 = not signed in, 403 = not allowed, 404 = no such thing, 409 = someone
   else got there first / wrong state, 400 = refused by a rule (the detail says
   which and how to fix it).
+- A board deployed with `DEMO_AS=<name>` is read-only: requests without a
+  token act as that person, every non-GET is refused with 403, and `/api/me`
+  adds `"demo": true`.
 - Every response carries `X-TM-Rules: <n>`, the board's current rules version.
   The CLI sends `X-TM-Rules-Known: <n>` (the version it was built with) and
   tells the agent when they differ.

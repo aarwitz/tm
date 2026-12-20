@@ -64,6 +64,9 @@ export async function signOut() {
 /** Signed-in user, or a redirect to sign in. */
 export async function requireMe() {
   if (!getToken()) {
+    // A read-only demo board answers without a token.
+    const res = await fetch('/api/me', { credentials: 'same-origin' }).catch(() => null);
+    if (res && res.ok) return res.json();
     toLogin();
     throw new Error('Signed out');
   }

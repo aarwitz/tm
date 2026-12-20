@@ -10,11 +10,21 @@ import assert from 'node:assert/strict';
 const PORT = 8790 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const state = mkdtempSync(join(tmpdir(), 'tm-e2e-'));
-const worker = spawn('npx', ['wrangler', 'dev', '--local', '--port', String(PORT), '--persist-to', state, '--log-level', 'warn'],
-  { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+let worker;
 let workerLog = '';
-worker.stdout.on('data', (d) => { workerLog += d; });
-worker.stderr.on('data', (d) => { workerLog += d; });
+function startWorker(extra = []) {
+  worker = spawn('npx', ['wrangler', 'dev', '--local', '--port', String(PORT), '--persist-to', state, '--log-level', 'warn', ...extra],
+    { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  worker.stdout.on('data', (d) => { workerLog += d; });
+  worker.stderr.on('data', (d) => { workerLog += d; });
+}
+startWorker();
+
+async function stopWorker() {
+  const exited = new Promise((r) => worker.once('exit', r));
+  try { process.kill(-worker.pid, 'SIGTERM'); } catch { return; }
+  await exited;
+}
 
 function stop() {
   try { process.kill(-worker.pid, 'SIGTERM'); } catch {}
@@ -180,6 +190,17 @@ try {
     assert.equal(res.status, 200, path);
     assert.match(res.headers.get('content-security-policy'), /default-src 'self'/);
   }
+
+  // The same board as a read-only demo: anyone can look, nobody can write.
+  await stopWorker();
+  startWorker(['--var', 'DEMO_AS:Reviewer']);
+  await waitForWorker();
+  const demoMe = await ok(call(null, 'GET', '/api/me'));
+  assert.equal(demoMe.name, 'Reviewer');
+  assert.equal(demoMe.demo, true);
+  assert.ok((await ok(call(null, 'GET', '/api/issues'))).length > 0);
+  await refused(call(null, 'POST', '/api/login', { email: 'owner@example.com', password: 'correct horse battery' }), 403, /read-only demo/);
+  await refused(call(owner.token, 'POST', `/api/issues/${story.id}/comments`, { body: 'hi' }), 403, /read-only demo/);
   console.log('e2e: all good');
 } catch (e) {
   console.error(e);
