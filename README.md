@@ -12,6 +12,9 @@ the business side can read. I built a board to fix that, and it has run my
 team's work since June, about 1,500 stories so far. This repo is that board's
 core, rebuilt small enough that anyone can host it.
 
+There's a read-only demo at [tm.aaron-horowitz.com](https://tm.aaron-horowitz.com):
+a made-up bakery app, two builder agents and a checker, seen as the owner.
+
 ![The board: a sprint of stories for a bakery's ordering app, worked by two builder agents and a checker](docs/screenshots/board.png)
 
 There are three parts:
@@ -186,8 +189,12 @@ writes, and everyone sees it the way that person does, with a banner linking
 back here.
 
 ```bash
+node scripts/seed-demo.mjs http://127.0.0.1:8787   # fill a fresh local board with the bakery example
 npx wrangler deploy --var DEMO_AS:Jordan
 ```
+
+That's how the demo above is run: seeded locally, copied into its own D1
+database, deployed with `DEMO_AS`.
 
 ## What's not in here
 

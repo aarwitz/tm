@@ -1,0 +1,40 @@
+// Fills an empty board with the bakery example from the screenshots.
+// Usage: node scripts/seed-demo.mjs http://127.0.0.1:8787   (a fresh `wrangler dev` board)
+const BASE = process.argv[2];
+const j = async (t, m, p, b, raw) => { const r = await fetch(BASE + p, { method: m, headers: { ...(t ? { authorization: 'Bearer ' + t } : {}), 'content-type': raw ? 'image/png' : 'application/json' }, body: raw || (b ? JSON.stringify(b) : undefined) }); const d = await r.json(); if (!r.ok) throw new Error(p + ' ' + JSON.stringify(d)); return d; };
+const own = (await j(null, 'POST', '/api/signup', { email: 'jordan@example.com', name: 'Jordan', password: 'correct horse battery' })).token;
+const inv = new URL((await j(own, 'POST', '/api/invites', { email: 'sam@example.com' })).url).searchParams.get('invite');
+const sam = (await j(null, 'POST', '/api/signup', { email: 'sam@example.com', name: 'Sam', password: 'correct horse battery', invite: inv })).token;
+const b1 = (await j(own, 'POST', '/api/agents', { name: 'builder-1' })).token;
+const b2 = (await j(own, 'POST', '/api/agents', { name: 'builder-2' })).token;
+const ck = (await j(own, 'POST', '/api/agents', { name: 'checker' })).token;
+await j(own, 'POST', '/api/sprints', { name: 'Sprint 3' });
+const s = await j(own, 'POST', '/api/sprints', { name: 'Sprint 4: holiday orders' }); await j(own, 'POST', `/api/sprints/${s.id}/start`);
+const d = (look, asked) => `## What will look different, and where\n${look}\n\n## What was asked\n> ${asked}\n\n## For the developer\nSee the order flow.`;
+const mk = (t, title, look, asked, extra = {}) => j(t, 'POST', '/api/issues', { title, description: d(look, asked), sprint_id: 'active', repo: 'bakery/orders-app', ...extra });
+const doneS = await mk(b1, 'Show pickup times in the customer\'s time zone', 'The pickup time on the order page shows local time.', 'people keep showing up an hour early', { priority: 1, points: 2 });
+const rev = await mk(b1, 'Let customers pre-order holiday pies', 'A new Holiday menu section on the order page, open until Dec 22.', 'can people order pies ahead for christmas', { priority: 1, points: 5 });
+const risky = await mk(b2, 'Email everyone about holiday hours', 'Every customer gets one email with the new holiday hours.', 'tell everyone we close early on the 24th', { priority: 2, points: 1 });
+const prog = await mk(b2, 'Fix the cart emptying when the app is reopened', 'The cart keeps its items after closing and reopening the app.', 'my cart was empty again when I came back', { priority: 1, points: 3 });
+const q = await mk(own, 'Gift cards at checkout', 'A gift card field on the checkout page.', 'customers asked about gift cards', { priority: 2, points: 5 });
+const blk = await mk(own, 'Turn on Apple Pay', 'An Apple Pay button at checkout on iPhones.', 'add apple pay', { priority: 2, points: 3 });
+await mk(own, 'Add a "sold out" badge to menu items', 'Sold-out items show a grey badge and can\'t be added to the cart.', 'we ran out of croissants and people still ordered them', { priority: 3, points: 2 });
+await mk(own, 'Let staff mark an order as ready', 'A Ready button on the staff order list; the customer gets a text.', 'can we text people when the order is ready', { priority: 3, points: 3 });
+await j(own, 'POST', '/api/issues', { title: 'Loyalty stamps', priority: 4 });
+await j(own, 'POST', '/api/issues', { title: 'Dark mode for the staff app', priority: 4 });
+const png = new Uint8Array([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130]);
+async function handIn(t, id, text, ver, held) { if (!held) await j(t, 'POST', '/api/issues/claim', { id }); const c = await j(t, 'POST', `/api/issues/${id}/comments`, { kind: 'report', body: text }); await j(t, 'POST', `/api/issues/${id}/comments/${c.id}/files?name=after.png`, null, png); await j(t, 'PATCH', `/api/issues/${id}`, { version: ver, branch: `issue-${id}`, status: 'in_review' }); }
+await handIn(b1, doneS.id, 'Done: pickup times now show in the customer\'s own time. Before and after attached.', 'a1b2c3d4e5f6');
+await j(ck, 'POST', `/api/issues/${doneS.id}/check`, { result: 'pass', results: { commit: 'a1b2c3d4e5f6', command: 'npm test', passed: 212, failed: 0 } });
+await j(b1, 'PATCH', `/api/issues/${doneS.id}`, { status: 'done' });
+await handIn(b1, rev.id, 'Done: the Holiday menu shows on the order page with five pies, open until Dec 22. Ordered one end to end on staging (picture).', 'b2c3d4e5f6a7');
+await j(b2, 'POST', '/api/issues/claim', { id: risky.id }); await j(b2, 'PATCH', `/api/issues/${risky.id}`, { tier: 'risky' });
+await j(b2, 'POST', `/api/issues/${risky.id}/plan`, { body: 'Plan: send to the team list first, then everyone. Show the test email before release.' });
+await handIn(b2, risky.id, 'Done: the email is written and sent to the team list (picture). Ready to send to all 1,840 customers once released.', 'c3d4e5f6a7b8', true);
+await j(b2, 'POST', '/api/issues/claim', { id: prog.id });
+await j(b1, 'POST', '/api/issues/claim', { id: q.id });
+await j(b1, 'POST', `/api/issues/${q.id}/refine`, { reason: 'Should gift cards work for pickup orders only, or delivery too?', options: ['Pickup only', 'Pickup and delivery'], recommend: 1 });
+await j(own, 'PATCH', `/api/issues/${blk.id}`, { needs: 'Jordan: sign in to the Apple developer account to add the merchant ID (sign-in)' });
+await j(b1, 'POST', '/api/issues/claim', { id: blk.id }); await j(b1, 'PATCH', `/api/issues/${blk.id}`, { block: 'Waiting on the Apple merchant ID' });
+await j(b2, 'POST', `/api/issues/${rev.id}/decisions`, { said: 'pies close the 22nd, no exceptions', reading: 'Holiday pre-orders stop at midnight on Dec 22; no late orders.' });
+console.log('Seeded. Signed in as Jordan, password: correct horse battery');
