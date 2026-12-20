@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tm",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "frontend",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
+  },
+  // The skill and CLI ship inside the Worker so agents can fetch the current ones from their board.
+  "rules": [{ "type": "Text", "globs": ["**/*.md", "**/cli/tm"], "fallthrough": true }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tm",
+      // `npx wrangler d1 create tm` prints this id.
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

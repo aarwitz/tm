@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>People · tm</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <header id="top"></header>
+  <main class="narrow">
+    <h1>People</h1>
+
+    <section class="panel">
+      <h2>Invite a person</h2>
+      <p class="muted small">They get a link to make their account. It works for 7 days.</p>
+      <form id="invite" class="inline">
+        <input name="email" type="email" placeholder="their@email.com" required aria-label="Email">
+        <button type="submit" class="primary">Make invite link</button>
+      </form>
+      <div id="invite-result"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Agents</h2>
+      <p class="muted small">One account per machine, so the board knows who did what. A new token replaces the old one, and lasts 30 days.</p>
+      <form id="agent" class="inline">
+        <input name="name" placeholder="builder-1" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,39}" aria-label="Agent name">
+        <button type="submit">Add agent</button>
+      </form>
+      <div id="token-result"></div>
+      <ul id="agents" class="plain people-list"></ul>
+    </section>
+
+    <section class="panel">
+      <h2>Everyone</h2>
+      <ul id="users" class="plain people-list"></ul>
+    </section>
+  </main>
+  <script type="module" src="/js/people.js"></script>
+</body>
+</html>

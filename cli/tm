@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""tm: command-line client for a tm board.
+
+One file, Python 3 standard library only. Point it at your board with
+$TM_BASE_URL (or `tm login --base URL`), then sign in with `tm login`
+(people) or `tm use-token` (agents).
+"""
+
+import argparse
+import getpass
+import json
+import mimetypes
+import os
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.0"
+RULES_VERSION = 1
+
+CONFIG_DIR = os.path.expanduser("~/.config/tm")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+SESSION_PATH = os.path.join(CONFIG_DIR, "session.json")
+WATCH_CURSOR_PATH = os.path.join(CONFIG_DIR, "watch.cursor")
+SKILL_PATH = os.path.expanduser("~/.claude/skills/tm/SKILL.md")
+
+STATUSES = ["to_do", "in_progress", "in_review", "blocked", "done"]
+TIERS = ["small", "normal", "risky"]
+
+RAW = False
+_rules_notice_shown = False
+
+
+class TmError(Exception):
+    pass
+
+
+# ---- local files -------------------------------------------------------------
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_private_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(path, 0o600)
+
+
+def base_url():
+    url = os.environ.get("TM_BASE_URL") or read_json(CONFIG_PATH).get("base_url")
+    if not url:
+        raise TmError("No board set. Export TM_BASE_URL=https://your-board.example "
+                      "or run `tm login --base https://your-board.example`.")
+    return url.rstrip("/")
+
+
+def token():
+    return os.environ.get("TM_TOKEN") or read_json(SESSION_PATH).get("token")
+
+
+def text_arg(value):
+    """A literal string, `@path` for a file's contents, or `-` for stdin."""
+    if value is None:
+        return None
+    if value == "-":
+        return sys.stdin.read()
+    if value.startswith("@") and len(value) > 1:
+        try:
+            with open(os.path.expanduser(value[1:])) as f:
+                return f.read()
+        except OSError as e:
+            raise TmError("Can't read %s: %s" % (value[1:], e.strerror))
+    return value
+
+
+# ---- HTTP --------------------------------------------------------------------
+
+def rules_notice(board_rules):
+    """The one-line warning when the board's rules are newer than this copy."""
+    if board_rules is None or str(board_rules) == str(RULES_VERSION):
+        return None
+    return ("TM rules changed (you have %s, the board has %s). "
+            "Run `tm rules` and follow them, then `tm self-update`." % (RULES_VERSION, board_rules))
+
+
+def _note_rules(headers):
+    global _rules_notice_shown
+    msg = rules_notice(headers.get("X-TM-Rules"))
+    if msg and not _rules_notice_shown:
+        _rules_notice_shown = True
+        print(msg, file=sys.stderr)
+
+
+def request(method, path, body=None, data=None, content_type=None, auth=True, raw=False):
+    url = base_url() + path
+    headers = {
+        "User-Agent": "tm-cli/%s" % VERSION,
+        "X-TM-Rules-Known": str(RULES_VERSION),
+        "Accept": "application/json",
+    }
+    if auth:
+        t = token()
+        if t:
+            headers["Authorization"] = "Bearer " + t
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    elif data is not None:
+        headers["Content-Type"] = content_type or "application/octet-stream"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            _note_rules(resp.headers)
+            payload = resp.read()
+    except urllib.error.HTTPError as e:
+        _note_rules(e.headers)
+        payload = e.read()
+        try:
+            detail = json.loads(payload).get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+        if e.code == 401 and not detail:
+            detail = "Not signed in. Run `tm login` or `tm use-token`."
+        raise TmError(detail or "%s %s failed: HTTP %s" % (method, path, e.code))
+    except urllib.error.URLError as e:
+        raise TmError("Can't reach %s: %s" % (base_url(), e.reason))
+    if raw:
+        return payload
+    if not payload:
+        return None
+    try:
+        return json.loads(payload)
+    except ValueError:
+        return payload.decode(errors="replace")
+
+
+def get(path, **params):
+    q = {k: v for k, v in params.items() if v not in (None, False, "")}
+    for k, v in q.items():
+        if v is True:
+            q[k] = "1"
+    return request("GET", path + ("?" + urllib.parse.urlencode(q) if q else ""))
+
+
+def post(path, body=None):
+    return request("POST", path, body=body if body is not None else {})
+
+
+def patch(path, body):
+    return request("PATCH", path, body=body)
+
+
+def emit(obj, render):
+    if RAW:
+        print(json.dumps(obj, indent=2))
+    else:
+        render(obj)
+
+
+# ---- rendering ---------------------------------------------------------------
+
+def who(u):
+    if not u:
+        return "-"
+    return u.get("name") + (" (agent)" if u.get("is_agent") else "")
+
+
+def summary_line(i):
+    bits = ["#%s" % i["id"], i["status"], i.get("tier") or "normal",
+            "P%s" % (i.get("priority") or "-")]
+    if i.get("assignee"):
+        bits.append("@" + i["assignee"]["name"])
+    if i.get("refinement"):
+        bits.append("QUESTION")
+    if i.get("needs_people"):
+        bits.append("NEEDS:" + ",".join(i["needs_people"]))
+    if i.get("approved"):
+        bits.append("APPROVED")
+    if i.get("checked"):
+        bits.append("CHECKED")
+    return "%-60s  %s" % (" ".join(bits), i["title"])
+
+
+def print_list(items):
+    if not items:
+        print("(nothing)")
+    for i in items:
+        print(summary_line(i))
+
+
+def file_url(f):
+    u = f.get("url") or "/api/files/%s" % f["id"]
+    return u if u.startswith("http") else base_url() + u
+
+
+def print_files(files, indent="  "):
+    for f in files or []:
+        print("%s[file %s] %s (%s, %s bytes) %s" % (indent, f["id"], f["name"], f.get("mime"), f.get("size"), file_url(f)))
+
+
+def print_issue(i):
+    print("#%s %s" % (i["id"], i["title"]))
+    print("status %s | tier %s | priority %s | points %s | sprint %s" % (
+        i["status"], i.get("tier"), i.get("priority") or "-", i.get("points") or "-", i.get("sprint_id") or "backlog"))
+    print("assignee %s | reporter %s | repo %s" % (who(i.get("assignee")), who(i.get("reporter")), i.get("repo") or "-"))
+    for k in ("branch", "version", "pr_url", "blocked_reason"):
+        if i.get(k):
+            print("%s: %s" % (k, i[k]))
+    flags = [f for f in ("approved", "checked") if i.get(f)]
+    if flags:
+        print("flags: " + ", ".join(flags))
+    if i.get("needs"):
+        print("\nNeeds a person:\n" + i["needs"])
+    r = i.get("refinement")
+    if r:
+        print("\nQuestion (asked by %s): %s" % (r.get("asked_by") or "-", r.get("reason")))
+        for n, opt in enumerate(r.get("options") or [], 1):
+            star = "  (recommended)" if r.get("recommend") == n else ""
+            print("  %d. %s%s" % (n, opt, star))
+    if i.get("description"):
+        print("\n" + i["description"].rstrip())
+    if i.get("acceptance"):
+        print("\nAcceptance:\n" + i["acceptance"].rstrip())
+    if i.get("story_files"):
+        print("\nFiles on the story:")
+        print_files(i["story_files"])
+    gate = i.get("gate") or {}
+    for stage in ("in_review", "done"):
+        g = gate.get(stage)
+        if g and not g.get("ok") and g.get("missing"):
+            print("\nBefore %s:" % stage)
+            for m in g["missing"]:
+                print("  - " + m)
+    if i.get("checks"):
+        print("\nChecks:")
+        for c in i["checks"]:
+            print("  %s by %s on %s: %s passed, %s failed (%s)  %s" % (
+                c["result"].upper(), who(c.get("checker")), (c.get("commit") or "")[:12],
+                c.get("passed"), c.get("failed"), c.get("command"), c.get("created_at", "")[:16]))
+    if i.get("decisions"):
+        print("\nDecisions:")
+        for d in i["decisions"]:
+            print("  [%s] %s: said %r, read as %r%s" % (
+                d["id"], d["status"], d["said"], d["reading"], (" (%s)" % d["note"]) if d.get("note") else ""))
+    if i.get("comments"):
+        print("\nComments:")
+        for c in i["comments"]:
+            kind = c.get("kind") or "note"
+            if c.get("verdict"):
+                kind += ":" + c["verdict"]
+            print("\n- [%s] %s, %s (comment %s)" % (kind, who(c.get("author")), c.get("created_at", "")[:16], c["id"]))
+            for line in (c.get("body") or "").rstrip().splitlines():
+                print("  " + line)
+            print_files(c.get("files"), "    ")
+
+
+def print_event(e):
+    print("%s #%s %s: %s by %s%s" % (
+        e.get("created_at", "")[:16], e.get("issue_id"), e.get("issue_title") or "", e["type"],
+        who(e.get("actor")), (" — %s" % json.dumps(e["detail"])) if e.get("detail") else ""))
+
+
+# ---- accounts ----------------------------------------------------------------
+
+def save_session(tok, user):
+    write_private_json(SESSION_PATH, {"token": tok, "email": user.get("email"), "name": user.get("name")})
+
+
+def read_password(value, prompt="Password: "):
+    if value:
+        return text_arg(value).rstrip("\n")
+    return getpass.getpass(prompt)
+
+
+def save_base(url):
+    if url:
+        cfg = read_json(CONFIG_PATH)
+        cfg["base_url"] = url.rstrip("/")
+        write_private_json(CONFIG_PATH, cfg)
+
+
+def cmd_login(a):
+    save_base(a.base)
+    res = request("POST", "/api/login", {"email": a.email, "password": read_password(a.password)}, auth=False)
+    save_session(res["token"], res["user"])
+    print("signed in as %s" % who(res["user"]))
+
+
+def cmd_signup(a):
+    save_base(a.base)
+    body = {"email": a.email, "name": a.name, "password": read_password(a.password)}
+    if a.invite:
+        body["invite"] = a.invite
+    res = request("POST", "/api/signup", body, auth=False)
+    save_session(res["token"], res["user"])
+    print("account made; signed in as %s%s" % (who(res["user"]), " (owner)" if res["user"].get("is_owner") else ""))
+
+
+def cmd_logout(a):
+    try:
+        post("/api/logout")
+    except TmError:
+        pass
+    if os.path.exists(SESSION_PATH):
+        os.remove(SESSION_PATH)
+    print("signed out")
+
+
+def cmd_use_token(a):
+    tok = getpass.getpass("Token: ").strip()
+    if not tok:
+        raise TmError("No token given.")
+    os.environ["TM_TOKEN"] = tok
+    user = get("/api/me")
+    save_session(tok, user)
+    print("token saved; this machine is %s" % who(user))
+
+
+def cmd_whoami(a):
+    emit(get("/api/me"), lambda u: print("%s <%s>%s%s" % (
+        u["name"], u["email"], " owner" if u.get("is_owner") else "", " is_agent: true" if u.get("is_agent") else "")))
+
+
+def cmd_version(a):
+    board = request("GET", "/api/version", auth=False)
+    emit({"cli": VERSION, "cli_rules": RULES_VERSION, "board": board}, lambda o: print(
+        "tm %s (rules %s); board %s (rules %s)" % (VERSION, RULES_VERSION, board.get("version"), board.get("rules_version"))))
+
+
+def cmd_rules(a):
+    print(request("GET", "/api/agent/rules", raw=True).decode())
+
+
+def in_git_checkout(path):
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return True
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        d = parent
+
+
+def atomic_write(path, data, mode=None):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tm-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def skill_is_installed_copy(path=SKILL_PATH):
+    return (os.path.isfile(path) and not os.path.islink(path)
+            and not os.path.islink(os.path.dirname(path)))
+
+
+def cmd_self_update(a):
+    me = os.path.realpath(__file__)
+    if in_git_checkout(me):
+        raise TmError("%s is in a git checkout; update it with `git pull` there." % me)
+    src = request("GET", "/api/agent/cli", raw=True)
+    if not src.startswith(b"#!") or b"RULES_VERSION" not in src:
+        raise TmError("The board sent something that isn't the tm CLI; nothing changed.")
+    atomic_write(me, src, os.stat(me).st_mode & 0o7777)
+    print("updated %s" % me)
+    if skill_is_installed_copy():
+        atomic_write(SKILL_PATH, request("GET", "/api/agent/rules", raw=True))
+        print("updated %s" % SKILL_PATH)
+
+
+def cmd_invite(a):
+    emit(post("/api/invites", {"email": a.email}), lambda r: print("%s (valid until %s)" % (r["url"], r["expires_at"][:10])))
+
+
+def cmd_mint_token(a):
+    r = post("/api/agents", {"name": a.name})
+    emit(r, lambda r: print("token for %s (expires %s), shown once:\n%s\n\nOn that machine run `tm use-token` and paste it." % (
+        r["name"], r["expires_at"][:10], r["token"])))
+
+
+def cmd_agents(a):
+    emit(get("/api/agents"), lambda rows: [print("%-20s token expires %s" % (
+        r["name"], (r.get("token_expires_at") or "never minted")[:10])) for r in rows] or (not rows and print("(no agents)")))
+
+
+def cmd_users(a):
+    emit(get("/api/users"), lambda rows: [print("%-20s %s%s%s" % (
+        r["name"], r["email"], " owner" if r.get("is_owner") else "", " agent" if r.get("is_agent") else "")) for r in rows])
+
+
+# ---- stories -----------------------------------------------------------------
+
+def cmd_list(a):
+    emit(get("/api/issues", status=a.status, sprint=a.sprint, backlog=a.backlog, mine=a.mine, repo=a.repo,
+             needs_refinement=a.needs_refinement, limit=a.limit), print_list)
+
+
+def cmd_search(a):
+    emit(get("/api/issues", q=a.query, status=a.status), print_list)
+
+
+def cmd_get(a):
+    emit(get("/api/issues/%d" % a.id), print_issue)
+
+
+def changes_requested(detail):
+    """True when the newest review asks for changes and no report came after it."""
+    last_review = None
+    for c in detail.get("comments") or []:
+        if c.get("kind") == "review":
+            last_review = c
+    if not last_review or last_review.get("verdict") != "changes":
+        return False
+    return not any(c.get("kind") == "report" and c.get("created_at", "") > last_review.get("created_at", "")
+                   for c in detail.get("comments") or [])
+
+
+def cmd_mine(a):
+    items = [i for i in get("/api/issues", mine=True) if i["status"] != "done"]
+    flagged = set()
+    for i in items:
+        if i["status"] == "in_progress":
+            if changes_requested(get("/api/issues/%d" % i["id"])):
+                flagged.add(i["id"])
+    order = {"in_progress": 1, "blocked": 2, "to_do": 3, "in_review": 4}
+    items.sort(key=lambda i: (i["id"] not in flagged, order.get(i["status"], 5)))
+    if RAW:
+        print(json.dumps(items, indent=2))
+        return
+    if not items:
+        print("(nothing open)")
+    for i in items:
+        print(("!CHANGES-REQUESTED " if i["id"] in flagged else "") + summary_line(i))
+
+
+def cmd_claimable(a):
+    emit(get("/api/issues", claimable=True, repo=a.repo), print_list)
+
+
+def cmd_claim(a):
+    body = {"repo": a.repo} if a.repo else {}
+    if a.id:
+        body["id"] = a.id
+    else:
+        body["top"] = a.top
+    r = post("/api/issues/claim", body)
+    emit(r, lambda r: print_list(r["claimed"]) if r["claimed"] else print("nothing to claim"))
+
+
+def sprint_value(v):
+    if v is None:
+        return None
+    if v in ("active", "none", "backlog"):
+        return None if v != "active" else "active"
+    try:
+        return int(v)
+    except ValueError:
+        raise TmError("--sprint takes a sprint id, `active` or `none`.")
+
+
+def resolve_sprint(v):
+    s = sprint_value(v)
+    if s == "active":
+        active = [x for x in get("/api/sprints") if x["status"] == "active"]
+        if not active:
+            raise TmError("There's no active sprint.")
+        return active[0]["id"]
+    return s
+
+
+def needs_text(lines):
+    return "\n".join(text_arg(x).strip() for x in lines) if lines else None
+
+
+def cmd_create(a):
+    body = {"title": a.title}
+    for k in ("description", "acceptance"):
+        v = text_arg(getattr(a, k))
+        if v is not None:
+            body[k] = v
+    for k in ("priority", "points", "tier", "repo"):
+        if getattr(a, k) is not None:
+            body[k] = getattr(a, k)
+    if a.sprint is not None:
+        body["sprint_id"] = resolve_sprint(a.sprint)
+    if a.needs:
+        body["needs"] = needs_text(a.needs)
+    if a.as_is:
+        body["as_is"] = True
+    emit(post("/api/issues", body), lambda i: print("filed #%s %s" % (i["id"], i["title"])))
+
+
+def cmd_update(a):
+    body = {}
+    for k in ("status", "priority", "points", "tier", "repo", "branch", "version"):
+        if getattr(a, k) is not None:
+            body[k] = getattr(a, k)
+    for k in ("title", "description", "acceptance"):
+        v = text_arg(getattr(a, k))
+        if v is not None:
+            body[k] = v
+    if a.pr is not None:
+        body["pr_url"] = a.pr
+    if a.sprint is not None:
+        body["sprint_id"] = resolve_sprint(a.sprint)
+    if a.assign is not None:
+        body["assignee"] = None if a.assign.lower() == "none" else a.assign
+    if a.needs:
+        body["needs"] = needs_text(a.needs)
+    if a.clear_needs:
+        body["clear_needs"] = True
+    if a.block is not None:
+        body["block"] = text_arg(a.block)
+    if a.unblock:
+        body["unblock"] = True
+    if a.as_is:
+        body["as_is"] = True
+    if not body:
+        raise TmError("Nothing to change. See `tm update --help`.")
+    emit(patch("/api/issues/%d" % a.id, body), lambda i: print(summary_line(i)))
+
+
+def cmd_move(a):
+    emit(patch("/api/issues/%d" % a.id, {"status": a.status}), lambda i: print(summary_line(i)))
+
+
+def cmd_release(a):
+    emit(post("/api/issues/%d/release" % a.id, {"reason": text_arg(a.reason)}), lambda i: print(summary_line(i)))
+
+
+def cmd_refine(a):
+    if a.ready:
+        body = {"ready": True}
+        if a.text:
+            body["text"] = text_arg(a.text)
+    else:
+        if not a.reason:
+            raise TmError("Say what you need answered: --reason \"…\" (or --ready to clear the question).")
+        if a.option and not 2 <= len(a.option) <= 4:
+            raise TmError("Give 2 to 4 --option answers, or none.")
+        body = {"reason": text_arg(a.reason)}
+        if a.option:
+            body["options"] = a.option
+        if a.recommend is not None:
+            body["recommend"] = a.recommend
+    emit(post("/api/issues/%d/refine" % a.id, body), lambda i: print(summary_line(i)))
+
+
+def cmd_answer(a):
+    if (a.option is None) == (a.text is None):
+        raise TmError("Answer with --option N or --text \"…\".")
+    body = {"option": a.option} if a.option is not None else {"text": text_arg(a.text)}
+    emit(post("/api/issues/%d/answer" % a.id, body), lambda i: print(summary_line(i)))
+
+
+def upload(path, url_path):
+    path = os.path.expanduser(path)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise TmError("Can't read %s: %s" % (path, e.strerror))
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    name = os.path.basename(path)
+    return request("POST", "%s?name=%s" % (url_path, urllib.parse.quote(name)), data=data, content_type=mime)
+
+
+def cmd_comment(a):
+    body = {"body": text_arg(a.text)}
+    if a.kind:
+        body["kind"] = a.kind
+    c = post("/api/issues/%d/comments" % a.id, body)
+    files = [upload(p, "/api/issues/%d/comments/%d/files" % (a.id, c["id"])) for p in a.file or []]
+    c["files"] = files
+    emit(c, lambda c: (print("comment %s on #%s" % (c["id"], a.id)), print_files(files)))
+
+
+def cmd_attach(a):
+    if not a.to_story:
+        raise TmError("Story-level files are the reporter's material. Evidence goes on your comment: "
+                      "`tm comment ID --text … --file PATH`. Pass --to-story if this really belongs on the story.")
+    f = upload(a.file, "/api/issues/%d/files" % a.id)
+    emit(f, lambda f: print_files([f], ""))
+
+
+def cmd_rm_file(a):
+    request("DELETE", "/api/files/%d" % a.file_id)
+    print("removed file %s" % a.file_id)
+
+
+def cmd_review(a):
+    if a.approve == a.request_changes:
+        raise TmError("Pick one: --approve or --request-changes.")
+    body = {"verdict": "approve" if a.approve else "changes", "body": text_arg(a.text) or ""}
+    emit(post("/api/issues/%d/review" % a.id, body), lambda i: print(summary_line(i)))
+
+
+def load_results(path):
+    try:
+        with open(os.path.expanduser(path)) as f:
+            r = json.load(f)
+    except (OSError, ValueError) as e:
+        raise TmError("Can't read results %s: %s" % (path, e))
+    missing = [k for k in ("commit", "command", "passed", "failed") if k not in r]
+    if missing:
+        raise TmError("Results need %s. Example: "
+                      '{"commit": "<sha>", "command": "npm test", "passed": 42, "failed": 0}' % ", ".join(missing))
+    return r
+
+
+def cmd_check(a):
+    if a.pass_ == a.fail:
+        raise TmError("Pick one: --pass or --fail.")
+    body = {"result": "pass" if a.pass_ else "fail", "results": load_results(a.results), "body": text_arg(a.text) or ""}
+    emit(post("/api/issues/%d/check" % a.id, body), lambda i: print(summary_line(i)))
+
+
+def cmd_plan(a):
+    emit(post("/api/issues/%d/plan" % a.id, {"body": text_arg(a.text)}), lambda i: print(summary_line(i)))
+
+
+def cmd_reopen(a):
+    emit(post("/api/issues/%d/reopen" % a.id, {"reason": text_arg(a.reason)}), lambda i: print(summary_line(i)))
+
+
+def cmd_decide(a):
+    emit(post("/api/issues/%d/decisions" % a.id, {"said": text_arg(a.said), "reading": text_arg(a.reading)}),
+         lambda i: print("decision card filed on #%s; it binds nothing until the owner confirms it" % i["id"]))
+
+
+def cmd_decision(a):
+    body = {"action": a.action}
+    if a.note:
+        body["note"] = text_arg(a.note)
+    emit(post("/api/decisions/%d" % a.decision_id, body), lambda d: print("decision %s: %s" % (d["id"], d["status"])))
+
+
+def cmd_needs_you(a):
+    def render(r):
+        cards = r.get("cards") or []
+        if not cards:
+            print("(nothing needs you)")
+        for c in cards:
+            i = c["issue"]
+            print("[%s] #%s %s\n  %s" % (c["type"], i["id"], i["title"], c.get("text") or ""))
+            for n, opt in enumerate(c.get("options") or [], 1):
+                print("    %d. %s%s" % (n, opt, "  (recommended)" if c.get("recommend") == n else ""))
+            if c.get("decision_id"):
+                print("    tm decision %s confirm|decline" % c["decision_id"])
+    emit(get("/api/needs-you"), render)
+
+
+def cmd_rm(a):
+    if not a.yes:
+        raise TmError("Deleting a story can't be undone. Add --yes.")
+    request("DELETE", "/api/issues/%d" % a.id)
+    print("deleted #%s" % a.id)
+
+
+# ---- sprints -----------------------------------------------------------------
+
+def sprint_line(s):
+    c = s.get("counts") or {}
+    return "%-4s %-8s %-30s to_do %s, in progress %s, in review %s, blocked %s, done %s" % (
+        s["id"], s["status"], s["name"], c.get("to_do", 0), c.get("in_progress", 0),
+        c.get("in_review", 0), c.get("blocked", 0), c.get("done", 0))
+
+
+def cmd_sprints(a):
+    rows = get("/api/sprints")
+    if a.active:
+        rows = [s for s in rows if s["status"] == "active"]
+    emit(rows, lambda rows: [print(sprint_line(s)) for s in rows] or (not rows and print("(no sprints)")))
+
+
+def cmd_sprint_create(a):
+    emit(post("/api/sprints", {"name": a.name}), lambda s: print(sprint_line(s)))
+
+
+def cmd_sprint_start(a):
+    emit(post("/api/sprints/%d/start" % a.id), lambda s: print(sprint_line(s)))
+
+
+def cmd_sprint_end(a):
+    emit(post("/api/sprints/%d/end" % a.id), lambda s: print(sprint_line(s)))
+
+
+# ---- watch -------------------------------------------------------------------
+
+def read_cursor():
+    try:
+        with open(WATCH_CURSOR_PATH) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def write_cursor(c):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(WATCH_CURSOR_PATH, "w") as f:
+        f.write(str(c))
+
+
+def cmd_watch(a):
+    """Wait until something happens on my stories (or new work is ready), print it, exit 0.
+    Run it in the background from an agent session: its exit wakes the session."""
+    cursor = None if a.from_now else read_cursor()
+    if cursor is None:
+        # Start from now: skip everything already on the board.
+        cursor = 0
+        while True:
+            page = get("/api/events", after=cursor, limit=500, **{"for": "me"})
+            if not page.get("events"):
+                break
+            cursor = page.get("cursor") or cursor
+        write_cursor(cursor)
+    repo_of = {}
+    started = time.time()
+    while True:
+        r = get("/api/events", after=cursor, limit=100, **{"for": "me"})
+        events = r.get("events") or []
+        if r.get("cursor"):
+            cursor = r["cursor"]
+        if a.repo and events:
+            kept = []
+            for e in events:
+                iid = e.get("issue_id")
+                if iid not in repo_of:
+                    try:
+                        repo_of[iid] = get("/api/issues/%d" % iid).get("repo")
+                    except TmError:
+                        repo_of[iid] = None
+                if repo_of[iid] == a.repo:
+                    kept.append(e)
+            events = kept
+        write_cursor(cursor)
+        if events:
+            emit(events, lambda evs: [print_event(e) for e in evs])
+            return
+        if a.timeout and time.time() - started >= a.timeout:
+            print("nothing new")
+            return
+        time.sleep(a.interval)
+
+
+# ---- argument parsing --------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="tm", description="Command-line client for a tm board.")
+    p.add_argument("--raw", action="store_true", help="print full JSON")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    def cmd(name, fn, help_):
+        s = sub.add_parser(name, help=help_, description=help_)
+        s.set_defaults(fn=fn)
+        return s
+
+    s = cmd("login", cmd_login, "sign in as a person")
+    s.add_argument("--email", required=True)
+    s.add_argument("--password", help="`-` for stdin or @file; prompts if left out")
+    s.add_argument("--base", help="board URL to save as the default")
+    s = cmd("signup", cmd_signup, "make an account (the first one is the owner; later ones need an invite)")
+    s.add_argument("--email", required=True)
+    s.add_argument("--name", required=True)
+    s.add_argument("--invite")
+    s.add_argument("--password")
+    s.add_argument("--base")
+    cmd("logout", cmd_logout, "sign out on this machine")
+    cmd("use-token", cmd_use_token, "save an agent token (pasted at a hidden prompt)")
+    cmd("whoami", cmd_whoami, "who this machine is signed in as")
+    cmd("version", cmd_version, "CLI and board versions")
+    cmd("rules", cmd_rules, "print the board's current agent instructions")
+    cmd("self-update", cmd_self_update, "replace this CLI (and an installed skill copy) with the board's")
+
+    s = cmd("list", cmd_list, "list stories")
+    s.add_argument("--status", choices=STATUSES)
+    s.add_argument("--sprint", help="sprint id or `active`")
+    s.add_argument("--backlog", action="store_true")
+    s.add_argument("--mine", action="store_true")
+    s.add_argument("--repo")
+    s.add_argument("--needs-refinement", action="store_true")
+    s.add_argument("--limit", type=int)
+    s = cmd("search", cmd_search, "search stories")
+    s.add_argument("query")
+    s.add_argument("--status", choices=STATUSES)
+    s = cmd("get", cmd_get, "the whole story")
+    s.add_argument("id", type=int)
+    cmd("mine", cmd_mine, "my open stories, changes-requested first")
+    s = cmd("claimable", cmd_claimable, "unclaimed sprint stories, most important first")
+    s.add_argument("--repo")
+    s = cmd("claim", cmd_claim, "claim a story, or the top N")
+    s.add_argument("id", type=int, nargs="?")
+    s.add_argument("--top", type=int, default=1)
+    s.add_argument("--repo")
+    s = cmd("release", cmd_release, "drop your claim (mechanical reasons: time, access)")
+    s.add_argument("id", type=int)
+    s.add_argument("--reason", required=True)
+    s = cmd("refine", cmd_refine, "ask a person a question (or --ready to clear it)")
+    s.add_argument("id", type=int)
+    s.add_argument("--reason")
+    s.add_argument("--option", action="append", help="2 to 4 short answers")
+    s.add_argument("--recommend", type=int, help="the option you recommend, from 1")
+    s.add_argument("--ready", action="store_true")
+    s.add_argument("--text")
+    s = cmd("answer", cmd_answer, "answer a story's question (people)")
+    s.add_argument("id", type=int)
+    s.add_argument("--option", type=int)
+    s.add_argument("--text")
+
+    s = cmd("create", cmd_create, "file a story")
+    s.add_argument("--title", required=True)
+    s.add_argument("--description")
+    s.add_argument("--acceptance")
+    s.add_argument("--priority", type=int, choices=[1, 2, 3, 4])
+    s.add_argument("--points", type=int)
+    s.add_argument("--tier", choices=TIERS)
+    s.add_argument("--sprint", help="sprint id or `active`")
+    s.add_argument("--repo")
+    s.add_argument("--needs", action="append", help='"Who: what (kind)", repeatable')
+    s.add_argument("--as-is", action="store_true", help="skip the description rules (people only)")
+    s = cmd("update", cmd_update, "change a story")
+    s.add_argument("id", type=int)
+    s.add_argument("--status", choices=STATUSES)
+    s.add_argument("--priority", type=int, choices=[1, 2, 3, 4])
+    s.add_argument("--points", type=int)
+    s.add_argument("--tier", choices=TIERS)
+    s.add_argument("--sprint", help="sprint id, `active` or `none`")
+    s.add_argument("--repo")
+    s.add_argument("--branch")
+    s.add_argument("--pr")
+    s.add_argument("--version", help="the commit the work is at")
+    s.add_argument("--assign", help="a user name, or `none`")
+    s.add_argument("--needs", action="append")
+    s.add_argument("--clear-needs", action="store_true")
+    s.add_argument("--block")
+    s.add_argument("--unblock", action="store_true")
+    s.add_argument("--title")
+    s.add_argument("--description")
+    s.add_argument("--acceptance")
+    s.add_argument("--as-is", action="store_true")
+    s = cmd("move", cmd_move, "change a story's status")
+    s.add_argument("id", type=int)
+    s.add_argument("status", choices=STATUSES)
+    s = cmd("rm", cmd_rm, "delete a story (owner)")
+    s.add_argument("id", type=int)
+    s.add_argument("--yes", action="store_true")
+
+    s = cmd("comment", cmd_comment, "comment, with files as evidence")
+    s.add_argument("id", type=int)
+    s.add_argument("--text", required=True)
+    s.add_argument("--kind", choices=["note", "report", "plan"])
+    s.add_argument("--file", action="append")
+    s = cmd("attach", cmd_attach, "attach a file to the story itself (reporter or people)")
+    s.add_argument("id", type=int)
+    s.add_argument("--file", required=True)
+    s.add_argument("--to-story", action="store_true")
+    s = cmd("rm-file", cmd_rm_file, "remove a file")
+    s.add_argument("file_id", type=int)
+    s = cmd("plan", cmd_plan, "post a plan (needed before a risky story goes to review)")
+    s.add_argument("id", type=int)
+    s.add_argument("--text", required=True)
+    s = cmd("review", cmd_review, "approve or send back (people, not the assignee)")
+    s.add_argument("id", type=int)
+    s.add_argument("--approve", action="store_true")
+    s.add_argument("--request-changes", action="store_true")
+    s.add_argument("--text")
+    s = cmd("check", cmd_check, "record a test run of the story's version")
+    s.add_argument("id", type=int)
+    s.add_argument("--pass", dest="pass_", action="store_true")
+    s.add_argument("--fail", action="store_true")
+    s.add_argument("--results", required=True, help="JSON with commit, command, passed, failed")
+    s.add_argument("--text")
+    s = cmd("reopen", cmd_reopen, "send a story in review or done back to work")
+    s.add_argument("id", type=int)
+    s.add_argument("--reason", required=True)
+    s = cmd("decide", cmd_decide, "write down a decision for the owner to confirm")
+    s.add_argument("id", type=int)
+    s.add_argument("--said", required=True, help="their words")
+    s.add_argument("--reading", required=True, help="what you take it to mean")
+    s = cmd("decision", cmd_decision, "confirm or decline a decision card (owner)")
+    s.add_argument("decision_id", type=int)
+    s.add_argument("action", choices=["confirm", "decline"])
+    s.add_argument("--note")
+    cmd("needs-you", cmd_needs_you, "what's waiting on a person")
+
+    s = cmd("sprints", cmd_sprints, "list sprints")
+    s.add_argument("--active", action="store_true")
+    s = cmd("sprint-create", cmd_sprint_create, "make a sprint")
+    s.add_argument("name")
+    s = cmd("sprint-start", cmd_sprint_start, "start a sprint (ends the active one)")
+    s.add_argument("id", type=int)
+    s = cmd("sprint-end", cmd_sprint_end, "end a sprint")
+    s.add_argument("id", type=int)
+
+    s = cmd("invite", cmd_invite, "make a signup link for a person (owner)")
+    s.add_argument("email")
+    s = cmd("mint-token", cmd_mint_token, "make a token for an agent account (owner)")
+    s.add_argument("name")
+    cmd("agents", cmd_agents, "list agent accounts (owner)")
+    cmd("users", cmd_users, "list accounts")
+
+    s = cmd("watch", cmd_watch, "wait for news on my stories or new work, print it, exit")
+    s.add_argument("--repo")
+    s.add_argument("--from-now", action="store_true")
+    s.add_argument("--interval", type=int, default=20)
+    s.add_argument("--timeout", type=int)
+    return p
+
+
+def main(argv=None):
+    global RAW
+    p = build_parser()
+    a = p.parse_args(argv)
+    if not getattr(a, "fn", None):
+        p.print_help()
+        return 0
+    RAW = a.raw
+    try:
+        a.fn(a)
+    except TmError as e:
+        print("tm: %s" % e, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

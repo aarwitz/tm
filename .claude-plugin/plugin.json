@@ -1,0 +1,10 @@
+{
+  "name": "tm",
+  "version": "0.1.0",
+  "description": "Work a tm task board: claim stories, build them end to end, hand in with proof, and ask people only what only people can do.",
+  "author": { "name": "Aaron Horowitz" },
+  "homepage": "https://github.com/aarwitz/tm",
+  "repository": "https://github.com/aarwitz/tm",
+  "license": "MIT",
+  "keywords": ["tasks", "agents", "board", "sprint"]
+}

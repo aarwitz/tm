@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Board · tm</title>
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <header id="top"></header>
+  <main class="wide">
+    <div class="toolbar">
+      <div>
+        <h1 id="sprint-name">Board</h1>
+        <p class="muted small" id="sprint-meta"></p>
+      </div>
+      <div class="toolbar-actions">
+        <input id="filter" type="search" placeholder="Filter stories" aria-label="Filter stories">
+        <button type="button" id="new-story" class="primary">+ New story</button>
+      </div>
+    </div>
+
+    <div id="sprint-controls" class="sprint-controls" hidden></div>
+    <div id="no-sprint" class="panel empty" hidden></div>
+
+    <section id="board" class="board" aria-label="Active sprint"></section>
+
+    <section class="backlog">
+      <h2>Backlog</h2>
+      <p class="muted small">Stories not in a sprint.</p>
+      <ul id="backlog" class="story-list"></ul>
+    </section>
+  </main>
+
+  <dialog id="story-dialog">
+    <form method="dialog" id="story-form" class="stack">
+      <h2>New story</h2>
+      <label>Title <input name="title" required maxlength="200"></label>
+      <label>Description <textarea name="description" rows="8" placeholder="## What will look different, and where"></textarea></label>
+      <label>Acceptance <textarea name="acceptance" rows="3"></textarea></label>
+      <div class="row">
+        <label>Priority
+          <select name="priority">
+            <option value="">Unset</option><option value="1">P1 urgent</option><option value="2">P2</option>
+            <option value="3">P3</option><option value="4">P4 low</option>
+          </select>
+        </label>
+        <label>Points <input name="points" type="number" min="0" max="100"></label>
+        <label>Size
+          <select name="tier"><option value="normal">Normal</option><option value="small">Small</option><option value="risky">Risky</option></select>
+        </label>
+      </div>
+      <div class="row">
+        <label>Repo <input name="repo" placeholder="you/app"></label>
+        <label>Sprint <select name="sprint_id" id="sprint-select"></select></label>
+      </div>
+      <label class="check"><input type="checkbox" name="as_is"> Post as is (skip the plain-language check)</label>
+      <div class="actions">
+        <button type="button" value="cancel" id="story-cancel">Cancel</button>
+        <button type="submit" value="save" class="primary">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/js/board.js"></script>
+</body>
+</html>
