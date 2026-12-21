@@ -24,9 +24,19 @@ function chips(issue) {
   return out.join('');
 }
 
+// Teal while an agent works on it, gold while it waits on a person, dim once done.
+function light(issue) {
+  if (issue.status === 'done') return ' card-done';
+  const waits = issue.needs_people?.length || issue.refinement
+    || (issue.status === 'in_review' && issue.tier === 'risky' && !issue.approved);
+  if (waits) return ' card-waiting';
+  if (issue.status === 'in_progress' && issue.assignee?.is_agent) return ' card-live';
+  return '';
+}
+
 function card(issue) {
   return `
-    <a class="card" href="/issue/${issue.id}" draggable="true" data-id="${issue.id}">
+    <a class="card${light(issue)}" href="/issue/${issue.id}" draggable="true" data-id="${issue.id}">
       <span class="card-id">#${issue.id}</span>
       <span class="card-title">${escapeHtml(issue.title)}</span>
       <span class="card-chips">${chips(issue)}</span>
